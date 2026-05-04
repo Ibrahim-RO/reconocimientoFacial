@@ -1,0 +1,19 @@
+env
+backend_v3.db
+
+# Logs
+logs/
+*.log
+
+# Uploads
+uploads/
+
+# FAISS indices
+faiss_indices/
+
+# Variables de entorno
+.env
+
+# Python cache
+__pycache__/
+*.pyc

@@ -1,0 +1,395 @@
+Escenario Real: Kioskos en México
+
+                    ┌───────────────────────────────────────────────────────────┐
+                    │                    SERVIDOR CENTRAL                       │
+                    │                   (CDMX o Cloud)                          │
+                    │                                                           │
+                    │  ┌─────────┐  ┌─────────┐  ┌─────────┐  ┌─────────┐       │
+                    │  │ Worker  │  │ Worker  │  │ Worker  │  │ Worker  │       │
+                    │  │ Pool    │  │ Pool    │  │ Pool    │  │ Pool    │       │
+                    │  └─────────┘  └─────────┘  └─────────┘  └─────────┘       │
+                    │         ↑            ↑            ↑            ↑          │
+                    │         │            │            │            │          │
+                    │    ┌────┴────┐   ┌────┴────┐   ┌────┴────┐   ┌────┴────┐  │
+                    │    │ Queue   │   │ Queue   │   │ Queue   │   │ Queue   │  │
+                    │    │ Redis   │   │ Redis   │   │ Redis   │   │ Redis   │  │
+                    │    └────┬────┘   └────┬────┘   └────┬────┘   └────┬────┘  │
+                    └─────────┼─────────────┼─────────────┼─────────────┼───────┘
+                              │             │             │             │
+            (Internet)    ┌───┴───┐     ┌───┴───┐     ┌───┴───┐     ┌───┴───┐
+                          │       │     │       │     │       │     │       │
+                          ▼       ▼     ▼       ▼     ▼       ▼     ▼       ▼
+                         ┌─────────┐   ┌─────────┐   ┌─────────┐   ┌─────────┐
+                         │ Kiosko  │   │ Kiosko  │   │ Kiosko  │   │ Kiosko  │
+                         │ Suc A   │   │ Suc B   │   │ Suc C   │   │ Suc D   │
+                         │ (MTY)   │   │ (GDL)   │   │ (CDMX)  │   │ (CUN)   │
+                         └─────────┘   └─────────┘   └─────────┘   └─────────┘
+
+
+
+Factores Críticos a Considerar
+    ----------------------------------------------------------------------------
+    ----------------------------------------------------------------------------
+    Factor	                    Impacto
+    Latencia de red	            MTY → CDMX: 30-50ms, CUN → CDMX: 40-60ms
+    Ancho de banda	            Imagen de 200KB por reconocimiento
+    Concurrencia	            Horas pico: múltiples kioskos simultáneamente
+    Experiencia de usuario	    El usuario espera frente al kiosko
+    Disponibilidad	            Fallo de red = kiosko inoperativo
+
+
+
+
+
+┌─────────────────────────────────────────────────────────────────────────────────────────────┐
+│                          ARQUITECTURA HÍBRIDA CON FALLBACK LOCAL                            │
+└─────────────────────────────────────────────────────────────────────────────────────────────┘
+
+                                         KIOSKO
+                                    ┌─────────────────┐
+                                    │   Frontend      │
+                                    │   (React/Web)   │
+                                    └────────┬────────┘
+                                             │
+                    ┌────────────────────────┼────────────────────────┐
+                    │                        │                        │
+                    ▼                        ▼                        ▼
+          ┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐
+          │   Cache Local   │      │   Modo Rápido   │      │   Modo Offline  │
+          │   (IndexedDB)   │      │   (Async)       │      │   (Cola Local)  │
+          │  Últimos N      │      │   ─────────     │      │   ───────────   │
+          │  reconocimientos│      │   Encola y      │      │   Procesa cuando│
+          │                 │      │   sigue         │      │   hay conexión  │
+          └─────────────────┘      └────────┬────────┘      └─────────────────┘
+                                             │
+                                             ▼
+                                    ┌─────────────────┐
+                                    │   API Gateway   │
+                                    │   (Cloudflare)  │
+                                    └────────┬────────┘
+                                             │
+                                             ▼
+                                    ┌─────────────────┐
+                                    │   Servidor      │
+                                    │   Central       │
+                                    │   (Async)       │
+                                    └─────────────────┘
+
+
+Reconocimiento Asíncrono con Feedback Inmediato
+================================================================================================================================================
+    Aspecto	                Por qué Asíncrono es mejor
+    Experiencia de usuario	El kiosko puede mostrar "Procesando..." mientras envía la imagen. El usuario espera 1-2 segundos igual que con síncrono.
+    Tolerancia a fallos	    Si el servidor está saturado, la cola buffer absorbe la carga. El kiosko recibe respuesta eventual.
+    Escalabilidad	        Puedes agregar más workers sin cambiar los kioskos.
+    Ancho de banda	        Las respuestas son pequeñas (JSON), no bloquean.
+    Offline	                El kiosko puede almacenar reconocimientos localmente y sincronizar después.
+
+
+
+    ┌─────────────────────────────────────────────────────────────────────────────────────────────┐
+    │                    FLUJO DE RECONOCIMIENTO PARA KIOSKO (ASÍNCRONO)                          │
+    └─────────────────────────────────────────────────────────────────────────────────────────────┘
+
+    Kiosko                          Servidor Central                        Cliente (Webhook)
+        │                                      │                                       │
+        │  POST /recognize                     │                                       │
+        │  (imagen, branch_id)                 │                                       │
+        │─────────────────────────────────────>│                                       │
+        │                                      │                                       │
+        │                                      │ 1. Validar imagen                     │
+        │                                      │ 2. Guardar temporal                   │
+        │                                      │ 3. Crear tarea                        │
+        │                                      │ 4. Encolar                            │
+        │                                      │                                       │
+        │  202 Accepted                        │                                       │
+        │  {task_id, estimated_wait}           │                                       │
+        │<─────────────────────────────────────│                                       │
+        │                                      │                                       │
+        │  [Mostrar "Procesando..."]           │                                       │
+        │                                      │                                       │
+        │                                      │ Worker procesa:                       │
+        │                                      │ - Extrae embeddings                   │
+        │                                      │ - Busca en FAISS                      │
+        │                                      │ - Votación                            │
+        │                                      │                                       │
+        │                                      │  POST webhook                         │
+        │                                      │  {task_id, result}                    │
+        │                                      │──────────────────────────────────────>│
+        │                                      │                                       │
+        │  GET /task/{task_id}                 │                                       │
+        │  (polling cada 500ms)                │                                       │
+        │─────────────────────────────────────>│                                       │
+        │                                      │                                       │
+        │  200 OK                              │                                       │
+        │  {status: "completed", result}       │                                       │
+        │<─────────────────────────────────────│                                       │
+        │                                      │                                       │
+        │  [Mostrar resultado al usuario]      │                                       │
+
+
+Comparativa de Enfoques para Kioskos
+
+
+    Enfoque	                Ventajas	                                    Desventajas	                                                    Recomendado
+    ==================================================================================================================
+    Síncrono	            Simple, respuesta inmediata	                    Satura servidor, tiempos variables, sin tolerancia a fallos	    No
+    Asíncrono simple	    Escalable, buffer de cola	                    Usuario espera sin feedback	                                    Sí
+    Asíncrono + Webhook	    Muy escalable, notificación push	            Más complejo	                                                Ideal
+    Híbrido (cache local)	Respuesta instantánea para usuarios frecuentes	Requiere almacenamiento local                                   Perfecto
+
+
+
+
+
+┌─────────────────────────────────────────────────────────────────────────────────────────────┐
+│                           ARQUITECTURA PARA KIOSKOS EN MÉXICO                               │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                             │
+│   KIOSKO                                                                                    │
+│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
+│   │  1. Cache Local (IndexedDB) - Últimos 100 reconocimientos por sucursal              │   │
+│   │     → Respuesta inmediata (< 10ms) si la persona ya se autenticó antes              │   │
+│   │                                                                                     │   │
+│   │  2. Si no está en cache: Enviar al servidor (asíncrono)                             │   │
+│   │     → Mostrar "Verificando identidad..." (loader)                                   │   │
+│   │                                                                                     │   │
+│   │  3. Polling cada 500ms o Webhook para resultado                                     │   │
+│   │                                                                                     │   │
+│   │  4. Si no hay conexión: Guardar en cola local y sincronizar después                 │   │
+│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
+│                                          │                                                  │
+│                                          ▼                                                  │
+│   SERVIDOR CENTRAL                                                                          │
+│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
+│   │  • Cola Redis con prioridades (kioskos > batch)                                     │   │
+│   │  • Workers escalables (mínimo 4, máximo 16)                                         │   │
+│   │  • Webhook para notificar resultados                                                │   │
+│   │  • Cache distribuido (Redis) para reconocimientos recientes                         │   │
+│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
+│                                                                                             │
+└─────────────────────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+Arquitectura Kiosko vs Servidor Central
+
+
+
+┌─────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                              KIOSKO (Frontend)                                                      │
+│                              ┌─────────────────────────────────────────────────────────────────┐    │
+│                              │                    CAPA DE PRESENTACIÓN                         │    │
+│                              │  • Interfaz de usuario (React/Vue/Angular)                      │    │
+│                              │  • Captura de imagen desde cámara                               │    │
+│                              │  • Indicadores de carga y resultados                            │    │
+│                              └─────────────────────────────────────────────────────────────────┘    │
+│                              ┌─────────────────────────────────────────────────────────────────┐    │
+│                              │                    CAPA DE LÓGICA LOCAL                         │    │
+│                              │  • Cache de reconocimientos recientes (IndexedDB)               │    │
+│                              │  • Cola offline para cuando no hay internet                     │    │
+│                              │  • Cliente HTTP para comunicarse con servidor                   │    │
+│                              │  • Polling de resultados                                        │    │
+│                              └─────────────────────────────────────────────────────────────────┘    │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                                    │
+                                                    │ HTTPS
+                                                    ▼
+┌─────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                              SERVIDOR CENTRAL                                                       │
+│                              ┌─────────────────────────────────────────────────────────────────┐    │
+│                              │                    API GATEWAY (Flask)                          │    │
+│                              │  • Endpoint /recognize (recibe imagen del kiosko)               │    │
+│                              │  • Endpoint /task/{id} (consulta de estado)                     │    │
+│                              │  • Webhook para notificar resultados                            │    │
+│                              └─────────────────────────────────────────────────────────────────┘    │
+│                                                    │                                                │
+│                                                    ▼                                                │
+│                              ┌─────────────────────────────────────────────────────────────────┐    │
+│                              │                    COLA DE TAREAS (Redis)                       │    │
+│                              │  • Prioridad alta para kioskos                                  │    │
+│                              │  • Prioridad baja para batch                                    │    │
+│                              └─────────────────────────────────────────────────────────────────┘    │
+│                                                    │                                                │
+│                                                    ▼                                                │
+│                              ┌─────────────────────────────────────────────────────────────────┐    │
+│                              │                    WORKER POOL                                  │    │
+│                              │  • Extracción de embeddings                                     │    │
+│                              │  • Búsqueda en FAISS                                            │    │
+│                              │  • Votación ponderada                                           │    │
+│                              └─────────────────────────────────────────────────────────────────┘    │
+│                                                    │                                                │
+│                              ┌─────────────────────┴───────────────┬────────────────────────┐       │
+│                              ▼                                     ▼                        ▼       │
+│                    ┌─────────────────┐                    ┌─────────────────┐    ┌─────────────────┐│
+│                    │  FAISS Manager  │                    │  Base de Datos  │    │  Cache Redis    ││
+│                    │  (índices)      │                    │  (SQLite/Post)  │    │  (reconocimien- ││
+│                    │  • Global       │                    │  • persons      │    │   tos recientes)││
+│                    │  • Por sucursal │                    │  • branches     │    └─────────────────┘│
+│                    └─────────────────┘                    │  • logs         │                       │
+│                                                           └─────────────────┘                       │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+
+1. Componentes en el Kiosko (Frontend)
+    1.1 Qué corre en el kiosko
+
+        Componente	                    Tecnología	                Propósito
+        ========================================================================================================
+        Interfaz de usuario	            React / Vue / HTML5	        Capturar imagen, mostrar resultados
+        Cliente API	                    JavaScript Fetch/Axios	    Comunicarse con el servidor central
+        Cache local	                    IndexedDB / LocalStorage	Almacenar reconocimientos recientes
+        Cola offline	                IndexedDB	                Guardar peticiones cuando no hay internet
+        Polling manager	set             Interval / WebSocket	    Consultar resultados periódicamente
+    
+    1.2 Flujo en el Kiosko
+
+        ┌─────────────────────────────────────────────────────────────────────────────────────────────────────┐
+        │                              FLUJO DE KIOSKO                                                        │
+        ├─────────────────────────────────────────────────────────────────────────────────────────────────────┤
+        │                                                                                                     │
+        │  1. Usuario se para frente al kiosko                                                                │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  2. Capturar imagen desde cámara                                                                    │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  3. Calcular hash de la imagen (para cache)                                                         │
+        │         │                                                                                           │
+        │         ├───► ¿Hash en cache local? ───► Sí ───► Mostrar resultado inmediato (< 10ms)               │
+        │         │                                                                                           │
+        │         │ No                                                                                        │
+        │         ▼                                                                                           │
+        │  4. ¿Hay conexión a internet?                                                                       │
+        │         │                                                                                           │
+        │         ├───► No ───► Guardar en cola offline ───► Mostrar "Sin conexión, en cola"                  │
+        │         │                                                                                           │
+        │         │ Sí                                                                                        │
+        │         ▼                                                                                           │
+        │  5. Enviar imagen al servidor central (POST /recognize)                                             │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  6. Recibir task_id ───► Mostrar "Verificando identidad..." (loader)                                │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  7. Polling cada 500ms a GET /task/{task_id}                                                        │
+        │         │                                                                                           │
+        │         ├───► pending/processing ───► continuar polling                                             │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  8. completed ───► Mostrar resultado al usuario                                                     │
+        │         │                                                                                           │
+        │         ├───► Guardar en cache local (persona + hash)                                               │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  9. Fin                                                                                             │
+        │                                                                                                     │
+        └─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+    1.3 Datos que almacena el kiosko localmente
+        
+        Dato	                        Almacenamiento	    TTL	                        Propósito
+        ============================================================================================================
+        Hash de rostro → persona	    IndexedDB	        24 horas	                Cache rápido
+        Peticiones offline	            IndexedDB	        Hasta sincronizar	        Cola cuando no hay internet
+        Configuración	                LocalStorage	    Permanente	                URL del servidor, umbral, etc.
+    
+2. Componentes en el Servidor Central
+
+    2.1 Qué corre en el servidor
+        
+        Componente	            Tecnología	            Propósito
+        ============================================================================================================
+        API Gateway	            Flask	                Recibir peticiones de kioskos
+        Task Queue	            Redis	                Buffer de tareas con prioridad
+        Worker Pool	            Python Threads	        Procesamiento pesado
+        Face Service	        InsightFace + DeepFace	Extraer embeddings
+        FAISS Manager	        FAISS	                Búsqueda vectorial
+        Base de Datos	        PostgreSQL / SQLite	    Datos persistentes
+        Cache Distribuido	    Redis	                Resultados recientes
+        Webhook Dispatcher	    HTTP	                Notificar resultados
+    
+    2.2 Flujo en el Servidor Central
+
+        ┌─────────────────────────────────────────────────────────────────────────────────────────────────────┐
+        │                              FLUJO DE SERVIDOR CENTRAL                                              │
+        ├─────────────────────────────────────────────────────────────────────────────────────────────────────┤
+        │                                                                                                     │
+        │  API Gateway recibe POST /recognize                                                                 │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  1. Validar imagen y branch_id                                                                      │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  2. Verificar en cache Redis (hash → resultado reciente)                                            │
+        │         │                                                                                           │
+        │         ├───► Hit ───► Retornar resultado inmediato (sin encolar)                                   │
+        │         │                                                                                           │
+        │         │ Miss                                                                                      │
+        │         ▼                                                                                           │
+        │  3. Crear tarea en BD (status: pending)                                                             │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  4. Encolar en Redis con prioridad (kiosko = prioridad alta)                                        │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  5. Responder al kiosko con task_id (202 Accepted)                                                  │
+        │                                                                                                     │
+        │  ───────────────────────────────────────────────────────────────────────────────────────────────────│
+        │                                                                                                     │
+        │  Worker toma tarea de la cola                                                                       │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  6. Cambiar estado a "processing"                                                                   │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  7. Extraer embeddings de la imagen (4 modelos en paralelo)                                         │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  8. Buscar en FAISS (global + local)                                                                │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  9. Votación ponderada (8 votos)                                                                    │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  10. Guardar resultado en BD y en cache Redis                                                       │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  11. Cambiar estado a "completed"                                                                   │
+        │         │                                                                                           │
+        │         ▼                                                                                           │
+        │  12. Si hay webhook configurado, notificar                                                          │
+        │                                                                                                     │
+        └─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+    3. Matriz de Responsabilidades
+        Funcionalidad	                      Kiosko	Servidor Central
+        ============================================================================================================
+        Capturar imagen desde cámara	        ✅	        ❌
+        Cache local de reconocimientos	        ✅	        ❌
+        Cola offline	                        ✅	        ❌
+        Sincronización cuando hay internet	    ✅	        ❌
+        Polling de resultados	                ✅	        ❌
+        Webhook para notificaciones	            ❌	        ✅
+        Almacenamiento de tareas	            ❌	        ✅
+        Extracción de embeddings	            ❌	        ✅
+        Búsqueda en FAISS	                    ❌	        ✅
+        Votación ponderada	                    ❌	        ✅
+        Base de datos de personas	            ❌	        ✅
+        Índices FAISS (global + locales)	    ❌	        ✅
+        Cache distribuido (Redis)	            ❌	        ✅
+        Logging centralizado	                ❌	        ✅
+        Monitoreo y alertas	                    ❌	        ✅
+
+
+
+
+¿Qué hardware tenemos?
