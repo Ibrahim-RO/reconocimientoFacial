@@ -24,7 +24,7 @@ class Config:
     # Database
     SQLALCHEMY_DATABASE_URI = os.environ.get(
         'DATABASE_URL',
-        'postgresql://postgres:ibrahim@localhost:5432/faceid'
+        'sqlite:///backend_v3.db'
     )
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = {

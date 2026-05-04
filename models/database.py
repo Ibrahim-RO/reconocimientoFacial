@@ -28,7 +28,7 @@ except ImportError:
         class Config:
             SQLALCHEMY_DATABASE_URI = os.environ.get(
                 'DATABASE_URL',
-                'postgresql://usuario:ibrahim@localhost:5432/faceid'
+                'sqlite:///backend_v3.db'
             )
             SQLALCHEMY_ENGINE_OPTIONS = {
                 'pool_size': 10,
